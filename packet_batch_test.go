@@ -37,22 +37,13 @@ func packetBatchWriter(t *testing.T, s *session, interval time.Duration) <-chan 
 		})
 	}()
 	t.Cleanup(func() { cancel(); <-done; packetBatchInterval = previous })
-	// The packet downlink starts with one immediate idle cell.
-	select {
-	case first := <-cells:
-		if len(first.frames) != 0 || first.capacity != 512 {
-			t.Fatal("initial packet heartbeat")
-		}
-	case <-time.After(time.Second):
-		t.Fatal("missing initial packet heartbeat")
-	}
 	return cells
 }
 
 func TestPacketBatchDrainsFullCellsWithoutPerCellWindows(t *testing.T) {
-	const size = 50000
+	const size = 2*cell.PacketMaxCell + 5000
 	const interval = 100 * time.Millisecond
-	peer := mux.NewHTTP3(nil)
+	peer := mux.NewPacket(nil)
 	app, target := net.Pipe()
 	if _, err := peer.Open(target, "localhost:443"); err != nil {
 		t.Fatal(err)
@@ -67,8 +58,8 @@ func TestPacketBatchDrainsFullCellsWithoutPerCellWindows(t *testing.T) {
 	for received < size {
 		select {
 		case next := <-cells:
-			if next.capacity != 8192 {
-				t.Fatalf("partial backlog changed cell capacity: %d", next.capacity)
+			if next.capacity > cell.PacketMaxCell {
+				t.Fatalf("cell exceeded packet max: %d", next.capacity)
 			}
 			for _, frame := range next.frames {
 				if frame.Kind == cell.Data {
@@ -77,10 +68,9 @@ func TestPacketBatchDrainsFullCellsWithoutPerCellWindows(t *testing.T) {
 			}
 			if received >= size {
 				elapsed := next.at.Sub(start)
-				// Six full cells follow the first window and the partial tail
-				// waits one more; each cell previously restarted the window.
-				if elapsed < 2*interval || elapsed >= 4*interval {
-					t.Fatalf("backlog drained after %v, want two %v windows", elapsed, interval)
+				// Full cells bypass batching; only the final partial tail waits one window.
+				if elapsed >= 2*interval {
+					t.Fatalf("backlog drained after %v, want < %v", elapsed, 2*interval)
 				}
 			}
 		case <-time.After(5 * time.Second):
@@ -162,8 +152,61 @@ func TestPacketCreditLimitedBacklogKeepsPerCellBatching(t *testing.T) {
 	if err := peer.Receive([]cell.Frame{{Kind: cell.Credit, Stream: id, Body: cell.Uint32(20000)}}); err != nil {
 		t.Fatal(err)
 	}
-	// A small grant still coalesces: both resulting full cells wait.
-	if elapsed := collect(before + 16000).Sub(granted); elapsed < 3*interval/2 {
-		t.Fatalf("credit-limited cells were sent after %v without per-cell batching", elapsed)
+	// A small grant still coalesces within one batch window (exact-fit cell sends all 20000 bytes at once).
+	if elapsed := collect(before + 16000).Sub(granted); elapsed < interval/2 {
+		t.Fatalf("credit-limited cell was sent after %v without batching", elapsed)
+	}
+}
+
+func TestPacketMaxCellFitsInSingleReplayBlockWithoutFiller(t *testing.T) {
+	c := newPacketTest(t, true)
+	c.bootstrap()
+	c.module.packetMu.Lock()
+	p := c.module.packets[c.id]
+	c.module.packetMu.Unlock()
+	payload := bytes.Repeat([]byte{0x5a}, cell.PacketMaxData)
+	body, err := cell.Encode(1, cell.PacketMaxCell, []cell.Frame{{Kind: cell.Data, Stream: 1, Body: payload}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(body) != cell.PacketMaxCell {
+		t.Fatalf("unexpected cell len %d", len(body))
+	}
+	_, before := p.raw.Usage()
+	p.raw.Cork()
+	if err := writePacketCell(p.tls, body); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.raw.Uncork(); err != nil {
+		t.Fatal(err)
+	}
+	_, after := p.raw.Usage()
+	if added := after - before; added <= cell.PacketMaxCell || added > 65536 {
+		t.Fatalf("65344-byte cell ciphertext=%d did not fit in one 64 KiB block", added)
+	}
+}
+
+func TestPacketAdaptivePaddingProtectsSmallCellsAndSkipsBulk(t *testing.T) {
+	seen := make(map[int]bool)
+	for range 32 {
+		c := packetPaddedCapacity(36)
+		if c < 36+32 || c > 36+416 {
+			t.Fatalf("small cell pad out of range: %d", c)
+		}
+		seen[c] = true
+	}
+	if len(seen) < 4 {
+		t.Fatalf("small cell padding was not randomized: %d unique sizes", len(seen))
+	}
+	for range 16 {
+		c := packetPaddedCapacity(1500)
+		if c < 1500+64 || c > 1500+576 {
+			t.Fatalf("handshake cell pad out of range: %d", c)
+		}
+	}
+	for _, bulk := range []int{8192, 16384, cell.PacketMaxCell} {
+		if c := packetPaddedCapacity(bulk); c != bulk {
+			t.Fatalf("bulk cell %d was padded to %d", bulk, c)
+		}
 	}
 }

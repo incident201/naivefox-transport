@@ -74,10 +74,37 @@ func (c *Conn) signal() {
 }
 
 func (c *Conn) Put(sequence uint64, body []byte) (uint64, error) {
+	return c.put(sequence, body, sha256.Sum256(body), false)
+}
+
+// PutOwnedWithHash accepts a caller-owned buffer and its precomputed SHA-256
+// digest without re-hashing or cloning on the in-order fast path.
+func (c *Conn) PutOwnedWithHash(sequence uint64, body []byte, hash [32]byte) (uint64, error) {
+	return c.put(sequence, body, hash, true)
+}
+
+func (c *Conn) appendInputLocked(data []byte, owned bool) {
+	// Coalesce tiny blocks into 16 KiB buffers so metadata stays bounded,
+	// while transferring large owned blocks directly without a copy.
+	if owned && len(data) >= 16384 {
+		c.input = append(c.input, data)
+		return
+	}
+	for len(data) > 0 {
+		if len(c.input) == 0 || len(c.input[len(c.input)-1]) >= 16384 {
+			c.input = append(c.input, make([]byte, 0, 16384))
+		}
+		last := len(c.input) - 1
+		count := min(len(data), 16384-len(c.input[last]))
+		c.input[last] = append(c.input[last], data[:count]...)
+		data = data[count:]
+	}
+}
+
+func (c *Conn) put(sequence uint64, body []byte, hash [32]byte, owned bool) (uint64, error) {
 	if len(body) == 0 || len(body) > MaxBlock {
 		return 0, ErrSequence
 	}
-	hash := sha256.Sum256(body)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
@@ -105,23 +132,28 @@ func (c *Conn) Put(sequence uint64, body []byte) (uint64, error) {
 	if len(body) > UploadLimit-c.inputBytes {
 		return c.uploadNext, ErrFull
 	}
-	saved := append([]byte(nil), body...)
-	c.pending[sequence] = upload{saved, hash}
-	c.inputBytes += len(saved)
+	if sequence == c.uploadNext {
+		c.inputBytes += len(body)
+		c.appendInputLocked(body, owned)
+		c.receipts[c.uploadNext] = hash
+		c.uploadNext++
+		if c.uploadNext > ReceiptCount {
+			delete(c.receipts, c.uploadNext-ReceiptCount-1)
+		}
+	} else {
+		saved := body
+		if !owned {
+			saved = append([]byte(nil), body...)
+		}
+		c.pending[sequence] = upload{saved, hash}
+		c.inputBytes += len(saved)
+	}
 	for {
 		current, ok := c.pending[c.uploadNext]
 		if !ok {
 			break
 		}
-		for len(current.body) > 0 {
-			if len(c.input) == 0 || len(c.input[len(c.input)-1]) == 16384 {
-				c.input = append(c.input, make([]byte, 0, 16384))
-			}
-			last := len(c.input) - 1
-			count := min(len(current.body), 16384-len(c.input[last]))
-			c.input[last] = append(c.input[last], current.body[:count]...)
-			current.body = current.body[count:]
-		}
+		c.appendInputLocked(current.body, true)
 		c.receipts[c.uploadNext] = current.hash
 		delete(c.pending, c.uploadNext)
 		c.uploadNext++
@@ -281,28 +313,39 @@ func (c *Conn) Attach(generation, next uint64) error {
 }
 
 func (c *Conn) Next(ctx context.Context, generation, next uint64) (Block, error) {
+	seq, body, err := c.NextInto(ctx, generation, next, nil)
+	if err != nil {
+		return Block{}, err
+	}
+	return Block{seq, body}, nil
+}
+
+// NextInto copies the next block's body into dst (reusing its capacity when
+// large enough) so streaming download avoids per-block heap allocations while
+// preserving replay buffer isolation.
+func (c *Conn) NextInto(ctx context.Context, generation, next uint64, dst []byte) (uint64, []byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for {
 		if c.closed {
-			return Block{}, c.closeError()
+			return 0, nil, c.closeError()
 		}
 		if !c.attached || generation != c.generation {
-			return Block{}, ErrGeneration
+			return 0, nil, ErrGeneration
 		}
 		if next < c.outputFloor {
-			return Block{}, ErrGone
+			return 0, nil, ErrGone
 		}
 		if next > c.outputNext {
-			return Block{}, ErrSequence
+			return 0, nil, ErrSequence
 		}
 		if next < c.outputNext {
 			saved := c.output[next-c.outputFloor]
-			// The response writer owns one bounded copy, so ACK can release retention.
-			return Block{saved.Sequence, append([]byte(nil), saved.Body...)}, nil
+			out := append(dst[:0], saved.Body...)
+			return saved.Sequence, out, nil
 		}
 		if err := c.waitLocked(ctx, time.Time{}); err != nil {
-			return Block{}, err
+			return 0, nil, err
 		}
 	}
 }

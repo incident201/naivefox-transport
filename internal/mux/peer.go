@@ -14,7 +14,11 @@ import (
 
 type DialFunc func(context.Context, string) (net.Conn, error)
 
-const streamChunk = 16 * 1024
+const (
+	streamChunk       = 16 * 1024
+	packetOutputChunk = cell.PacketMaxData
+	packetOutputLimit = 512 * 1024
+)
 
 type Stats struct {
 	HTTP3         bool   `json:"http3,omitempty"`
@@ -39,6 +43,10 @@ type stream struct {
 	input            []cell.Frame
 	inputReady       chan struct{}
 	output           chan cell.Frame
+	outChunks        []cell.Frame
+	outFin           bool
+	outFinSeq        uint32
+	outSpace         chan struct{}
 	pending          *cell.Frame
 	open             *cell.Frame
 	ack              bool
@@ -71,6 +79,7 @@ type Peer struct {
 	dial    DialFunc
 	window  uint32
 	send    uint32
+	packet  bool
 	streams map[uint32]*stream
 	order   []uint32
 	cursor  int
@@ -85,7 +94,15 @@ func NewHTTP3(dial DialFunc) *Peer { return newPeer(dial, cell.HTTP3Window) }
 func NewPacket(dial DialFunc) *Peer {
 	p := newPeer(dial, cell.HTTP3Window)
 	p.send = cell.PacketWindow
+	p.packet = true
 	return p
+}
+
+func (p *Peer) creditThreshold() uint32 {
+	if p.packet {
+		return p.window / 4
+	}
+	return 1
 }
 
 func newPeer(dial DialFunc, window uint32) *Peer {
@@ -121,6 +138,11 @@ func (p *Peer) pressure(floor int64) Pressure {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	state := Pressure{Streams: len(p.streams)}
+	chunkSize := int64(streamChunk)
+	if p.packet {
+		chunkSize = packetOutputChunk
+	}
+	creditFloor := p.creditThreshold()
 	for _, s := range p.streams {
 		if !s.localFinSent && !s.reset {
 			state.Readable++
@@ -133,7 +155,7 @@ func (p *Peer) pressure(floor int64) Pressure {
 		state.Bytes += ready
 		if ready > 0 {
 			// Include a partially consumed first DATA frame.
-			state.FrameOverhead += ((ready+streamChunk-1)/streamChunk + 1) * cell.FrameHeader
+			state.FrameOverhead += ((ready+chunkSize-1)/chunkSize + 1) * cell.FrameHeader
 		}
 		if s.open != nil {
 			state.FrameOverhead += int64(s.open.Size())
@@ -148,11 +170,12 @@ func (p *Peer) pressure(floor int64) Pressure {
 		if s.grant > 0 {
 			state.FrameOverhead += cell.FrameHeader + 4
 		}
-		if queued == 0 && (s.pending != nil || len(s.output) > 0) {
+		hasFin := queued == 0 && (s.pending != nil || len(s.output) > 0 || (p.packet && s.outFin && !s.localFinSent))
+		if hasFin {
 			state.FrameOverhead += cell.FrameHeader
 		}
 		state.Queued += queued
-		if s.open != nil || s.ack || s.reset || s.grant > 0 || (s.queuedBytes.Load() == 0 && (s.pending != nil || len(s.output) > 0)) {
+		if s.open != nil || s.ack || s.reset || s.grant >= creditFloor || hasFin {
 			state.Controls++
 		}
 	}
@@ -161,7 +184,12 @@ func (p *Peer) pressure(floor int64) Pressure {
 
 func (p *Peer) newStream(id uint32) *stream {
 	ctx, cancel := context.WithCancel(p.ctx)
-	s := &stream{id: id, ctx: ctx, cancel: cancel, input: make([]cell.Frame, 0, int(p.window)/streamChunk+1), inputReady: make(chan struct{}, 1), output: make(chan cell.Frame, 16), credit: p.send, budget: p.window}
+	s := &stream{id: id, ctx: ctx, cancel: cancel, input: make([]cell.Frame, 0, int(p.window)/streamChunk+1), inputReady: make(chan struct{}, 1), credit: p.send, budget: p.window}
+	if p.packet {
+		s.outSpace = make(chan struct{}, 1)
+	} else {
+		s.output = make(chan cell.Frame, 16)
+	}
 	p.streams[id] = s
 	p.order = append(p.order, id)
 	p.stats.Opened++
@@ -231,6 +259,10 @@ func (p *Peer) fail(s *stream) {
 
 func (p *Peer) read(s *stream, conn net.Conn) {
 	defer p.wg.Done()
+	if p.packet {
+		p.readPacket(s, conn)
+		return
+	}
 	for {
 		body := make([]byte, streamChunk)
 		n, err := conn.Read(body)
@@ -253,6 +285,60 @@ func (p *Peer) read(s *stream, conn net.Conn) {
 					p.notify()
 				case <-s.ctx.Done():
 				}
+			} else if s.ctx.Err() == nil {
+				p.fail(s)
+			}
+			return
+		}
+	}
+}
+
+func (p *Peer) readPacket(s *stream, conn net.Conn) {
+	buf := make([]byte, packetOutputChunk)
+	for {
+		for s.queuedBytes.Load() >= packetOutputLimit {
+			select {
+			case <-s.outSpace:
+			case <-s.ctx.Done():
+				return
+			}
+		}
+		n, err := conn.Read(buf)
+		if n > 0 {
+			p.mu.Lock()
+			if s.ctx.Err() != nil {
+				p.mu.Unlock()
+				return
+			}
+			data := buf[:n]
+			for len(data) > 0 {
+				if len(s.outChunks) == 0 || len(s.outChunks[len(s.outChunks)-1].Body) >= packetOutputChunk {
+					s.outChunks = append(s.outChunks, cell.Frame{
+						Kind:     cell.Data,
+						Stream:   s.id,
+						Sequence: s.nextOut,
+						Body:     make([]byte, 0, min(len(data), packetOutputChunk)),
+					})
+				}
+				tail := &s.outChunks[len(s.outChunks)-1]
+				take := min(len(data), packetOutputChunk-len(tail.Body))
+				tail.Body = append(tail.Body, data[:take]...)
+				s.nextOut += uint32(take)
+				s.queuedBytes.Add(int64(take))
+				data = data[take:]
+			}
+			p.mu.Unlock()
+			p.notify()
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				p.mu.Lock()
+				if s.ctx.Err() == nil {
+					s.outFin = true
+					s.outFinSeq = s.nextOut
+				}
+				p.mu.Unlock()
+				p.notify()
 			} else if s.ctx.Err() == nil {
 				p.fail(s)
 			}
@@ -310,10 +396,16 @@ func (p *Peer) write(s *stream, conn net.Conn) {
 		}
 		p.mu.Lock()
 		s.budget += uint32(len(f.Body))
-		s.grant += uint32(len(f.Body))
+		notify := false
+		if !p.packet || !s.remoteFin {
+			s.grant += uint32(len(f.Body))
+			notify = s.grant >= p.creditThreshold()
+		}
 		p.stats.Delivered += uint64(len(f.Body))
 		p.mu.Unlock()
-		p.notify()
+		if notify {
+			p.notify()
+		}
 	}
 }
 
@@ -400,6 +492,9 @@ func (p *Peer) Receive(frames []cell.Frame) error {
 			}
 			s.input = append(s.input, f)
 			s.remoteFin = true
+			if p.packet {
+				s.grant = 0
+			}
 			s.notifyInput()
 		case cell.Reset:
 			if len(f.Body) != 0 || f.Sequence != 0 {
@@ -475,10 +570,22 @@ func (p *Peer) take(budget int, controlsOnly bool) []cell.Frame {
 			s.grant = 0
 		default:
 			if s.pending == nil {
-				select {
-				case value := <-s.output:
-					s.pending = &value
-				default:
+				if p.packet {
+					if len(s.outChunks) > 0 {
+						value := s.outChunks[0]
+						copy(s.outChunks, s.outChunks[1:])
+						s.outChunks[len(s.outChunks)-1] = cell.Frame{}
+						s.outChunks = s.outChunks[:len(s.outChunks)-1]
+						s.pending = &value
+					} else if s.outFin && !s.localFinSent {
+						s.pending = &cell.Frame{Kind: cell.Fin, Stream: id, Sequence: s.outFinSeq}
+					}
+				} else {
+					select {
+					case value := <-s.output:
+						s.pending = &value
+					default:
+					}
 				}
 			}
 			if s.pending != nil {
@@ -495,10 +602,16 @@ func (p *Peer) take(budget int, controlsOnly bool) []cell.Frame {
 						s.pending.Body = s.pending.Body[n:]
 						s.pending.Sequence += uint32(n)
 						s.credit -= uint32(n)
-						s.queuedBytes.Add(-int64(n))
+						rem := s.queuedBytes.Add(-int64(n))
 						p.stats.Sent += uint64(n)
 						if len(s.pending.Body) == 0 {
 							s.pending = nil
+						}
+						if p.packet && rem < packetOutputLimit {
+							select {
+							case s.outSpace <- struct{}{}:
+							default:
+							}
 						}
 					}
 				} else {

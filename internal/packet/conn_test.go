@@ -313,7 +313,7 @@ func TestMACBindsOperationSessionCountersAndExactBody(t *testing.T) {
 	if Verify(nil, "upload", "session", 1, 3, body, tag) {
 		t.Fatal("missing session secret")
 	}
-	if Verify(secret, "upload", "session", 1, 3, body, tag[:31]) {
+	if Verify(secret, "upload", "session", 1, 3, body, tag[:MACSize-1]) {
 		t.Fatal("truncated MAC")
 	}
 }

@@ -72,6 +72,9 @@ func (c *packetTestClient) request(path string, body []byte, cursor uint64, tag 
 		c.t.Fatal(err)
 	}
 	request.Header.Set("Content-Type", "application/octet-stream")
+	if c.id != "" && path != "/api/packet" {
+		request.Header.Set("NaiveFox-Session", c.id)
+	}
 	if tag != nil {
 		request.Header.Set("NaiveFox-Cursor", strconv.FormatUint(cursor, 10))
 		request.Header.Set("NaiveFox-MAC", hex.EncodeToString(tag))
@@ -92,6 +95,15 @@ func (c *packetTestClient) request(path string, body []byte, cursor uint64, tag 
 		c.t.Fatal(err)
 	}
 	return response.StatusCode, result
+}
+
+func (c *packetTestClient) uploadRequest(sequence uint64, body []byte, cursor uint64, tag []byte) (int, []byte) {
+	c.t.Helper()
+	framed := make([]byte, packetUploadPrefix+len(body))
+	binary.BigEndian.PutUint64(framed[:8], cursor)
+	copy(framed[8:packetUploadPrefix], tag)
+	copy(framed[packetUploadPrefix:], body)
+	return c.request("/api/packet/upload/"+strconv.FormatUint(sequence, 10), framed, 0, nil)
 }
 
 func (c *packetTestClient) flight(next uint64) (uint64, []byte) {
@@ -182,19 +194,19 @@ func (c *packetTestClient) bootstrap() {
 	}
 	last, auth := c.flight(next)
 	tag := packet.MAC(c.secret, "auth", c.id, 1, c.down, auth)
-	status, response = c.request("/api/packet/"+c.id+"/auth", auth, c.down, tag)
-	if status != 200 || len(response) < 44 {
+	status, response = c.request("/api/packet/auth", auth, c.down, tag)
+	if status != 200 || len(response) < packetAuthReplyHeader {
 		c.t.Fatal("auth", status)
 	}
-	status, again = c.request("/api/packet/"+c.id+"/auth", auth, c.down, tag)
+	status, again = c.request("/api/packet/auth", auth, c.down, tag)
 	if status != 200 || !bytes.Equal(response, again) {
 		c.t.Fatal("lost auth response is not replayable")
 	}
 	c.down = binary.BigEndian.Uint64(response[:8])
-	if !packet.Verify(c.secret, "auth-reply", c.id, 2, c.down, response[44:], response[8:40]) {
+	if !packet.Verify(c.secret, "auth-reply", c.id, 2, c.down, response[packetAuthReplyHeader:], response[8:8+packet.MACSize]) {
 		c.t.Fatal("auth reply MAC")
 	}
-	if _, err := c.raw.Put(1, response[44:]); err != nil {
+	if _, err := c.raw.Put(1, response[packetAuthReplyHeader:]); err != nil {
 		c.t.Fatal(err)
 	}
 	c.raw.Ack(last)
@@ -221,12 +233,12 @@ func (c *packetTestClient) bootstrap() {
 			down := c.down
 			c.downMu.Unlock()
 			tag := packet.MAC(c.secret, "upload", c.id, c.up, down, block.Body)
-			status, reply := c.request("/api/packet/"+c.id+"/upload/"+strconv.FormatUint(c.up, 10), block.Body, down, tag)
+			status, reply := c.uploadRequest(c.up, block.Body, down, tag)
 			if c.ctx.Err() != nil {
 				return
 			}
-			if status != 200 || len(reply) != 48 {
-				c.errors <- fmt.Errorf("upload status %d", status)
+			if status != 200 || len(reply) != packetUploadReplySize {
+				c.errors <- fmt.Errorf("upload status %d len %d", status, len(reply))
 				return
 			}
 			acknowledged := binary.BigEndian.Uint64(reply[:8])
@@ -235,7 +247,7 @@ func (c *packetTestClient) bootstrap() {
 				return
 			}
 			// A lost response is retried with precisely the same ciphertext and MAC.
-			status, duplicate := c.request("/api/packet/"+c.id+"/upload/"+strconv.FormatUint(c.up, 10), block.Body, down, tag)
+			status, duplicate := c.uploadRequest(c.up, block.Body, down, tag)
 			if c.ctx.Err() != nil {
 				return
 			}
@@ -255,7 +267,7 @@ func readPacketDownCell(reader io.Reader) ([]byte, error) {
 		return nil, err
 	}
 	size := binary.BigEndian.Uint32(prefix[:])
-	if size != 512 && size != 8192 && size != 65536 {
+	if size < cell.Header || size > cell.PacketMaxCell {
 		return nil, fmt.Errorf("down cell capacity %d", size)
 	}
 	body := make([]byte, size)
@@ -281,8 +293,9 @@ func (c *packetTestClient) download(generation uint64) *http.Response {
 	c.downMu.Lock()
 	cursor := c.down
 	c.downMu.Unlock()
-	path := fmt.Sprintf("/api/packet/%s/download?generation=%d&cursor=%d", c.id, generation, cursor)
+	path := fmt.Sprintf("/api/packet/download?generation=%d&cursor=%d", generation, cursor)
 	request, _ := http.NewRequestWithContext(c.ctx, http.MethodGet, c.server.URL+path, nil)
+	request.Header.Set("NaiveFox-Session", c.id)
 	request.Header.Set("NaiveFox-MAC", hex.EncodeToString(packet.MAC(c.secret, "download", c.id, generation, cursor, nil)))
 	response, err := c.server.Client().Do(request)
 	if err != nil {
@@ -300,51 +313,6 @@ func TestPacketTLSHTTPResumeAndMux(t *testing.T) {
 		t.Run(fmt.Sprintf("h2=%v", h2), func(t *testing.T) {
 			c := newPacketTest(t, h2)
 			c.bootstrap()
-			first := c.download(1)
-			var prefix [44]byte
-			if _, err := io.ReadFull(first.Body, prefix[:]); err != nil {
-				t.Fatal(err)
-			}
-			part := make([]byte, int(binary.BigEndian.Uint32(prefix[8:12]))/2)
-			if _, err := io.ReadFull(first.Body, part); err != nil {
-				t.Fatal(err)
-			}
-			first.Body.Close()
-			second := c.download(2)
-			go func() {
-				defer second.Body.Close()
-				for {
-					var header [44]byte
-					if _, err := io.ReadFull(second.Body, header[:]); err != nil {
-						return
-					}
-					sequence := binary.BigEndian.Uint64(header[:8])
-					size := binary.BigEndian.Uint32(header[8:12])
-					if size == 0 || size > packet.MaxBlock {
-						c.errors <- fmt.Errorf("download block length")
-						return
-					}
-					body := make([]byte, size)
-					if _, err := io.ReadFull(second.Body, body); err != nil {
-						return
-					}
-					c.downMu.Lock()
-					expected := c.down
-					c.downMu.Unlock()
-					if sequence != expected || !packet.Verify(c.secret, "down", c.id, sequence, 0, body, header[12:44]) {
-						c.errors <- fmt.Errorf("download MAC/sequence")
-						return
-					}
-					if _, err := c.raw.Put(c.input, body); err != nil {
-						c.errors <- err
-						return
-					}
-					c.input++
-					c.downMu.Lock()
-					c.down++
-					c.downMu.Unlock()
-				}
-			}()
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
@@ -363,10 +331,56 @@ func TestPacketTLSHTTPResumeAndMux(t *testing.T) {
 				conn.Write(body)
 				conn.(*net.TCPConn).CloseWrite()
 			}()
-			open, _ := cell.Encode(1, 4096, []cell.Frame{{Kind: cell.Open, Stream: 1, Body: []byte(listener.Addr().String())}})
+			first := c.download(1)
+			openFrame := cell.Frame{Kind: cell.Open, Stream: 1, Body: []byte(listener.Addr().String())}
+			open, _ := cell.Encode(1, cell.Header+openFrame.Size(), []cell.Frame{openFrame})
 			if err := writePacketCell(c.inner, open); err != nil {
 				t.Fatal(err)
 			}
+			var prefix [packetDownHeader]byte
+			if _, err := io.ReadFull(first.Body, prefix[:]); err != nil {
+				t.Fatal(err)
+			}
+			part := make([]byte, int(binary.BigEndian.Uint32(prefix[8:12]))/2)
+			if _, err := io.ReadFull(first.Body, part); err != nil {
+				t.Fatal(err)
+			}
+			first.Body.Close()
+			second := c.download(2)
+			go func() {
+				defer second.Body.Close()
+				for {
+					var header [packetDownHeader]byte
+					if _, err := io.ReadFull(second.Body, header[:]); err != nil {
+						return
+					}
+					sequence := binary.BigEndian.Uint64(header[:8])
+					size := binary.BigEndian.Uint32(header[8:12])
+					if size == 0 || size > packet.MaxBlock {
+						c.errors <- fmt.Errorf("download block length")
+						return
+					}
+					body := make([]byte, size)
+					if _, err := io.ReadFull(second.Body, body); err != nil {
+						return
+					}
+					c.downMu.Lock()
+					expected := c.down
+					c.downMu.Unlock()
+					if sequence != expected || !packet.Verify(c.secret, "down", c.id, sequence, 0, body, header[12:packetDownHeader]) {
+						c.errors <- fmt.Errorf("download MAC/sequence")
+						return
+					}
+					if _, err := c.raw.Put(c.input, body); err != nil {
+						c.errors <- err
+						return
+					}
+					c.input++
+					c.downMu.Lock()
+					c.down++
+					c.downMu.Unlock()
+				}
+			}()
 			opened := false
 			for !opened {
 				for _, frame := range c.take() {
@@ -376,9 +390,24 @@ func TestPacketTLSHTTPResumeAndMux(t *testing.T) {
 				}
 			}
 			payload := bytes.Repeat([]byte("byte-exact packet stream"), 4000)
-			data, _ := cell.Encode(2, 131072, []cell.Frame{{Kind: cell.Data, Stream: 1, Body: payload}, {Kind: cell.Fin, Stream: 1, Sequence: uint32(len(payload))}})
-			if err := writePacketCell(c.inner, data); err != nil {
-				t.Fatal(err)
+			for seq, offset := uint32(2), 0; offset < len(payload); seq++ {
+				end := min(len(payload), offset+cell.PacketMaxData)
+				frames := []cell.Frame{{Kind: cell.Data, Stream: 1, Sequence: uint32(offset), Body: payload[offset:end]}}
+				if end == len(payload) {
+					frames = append(frames, cell.Frame{Kind: cell.Fin, Stream: 1, Sequence: uint32(len(payload))})
+				}
+				used := cell.Header
+				for _, f := range frames {
+					used += f.Size()
+				}
+				data, err := cell.Encode(seq, used, frames)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := writePacketCell(c.inner, data); err != nil {
+					t.Fatal(err)
+				}
+				offset = end
 			}
 			var result []byte
 			finished := false
@@ -420,7 +449,7 @@ func TestPacketForgedRequestCannotMutateSession(t *testing.T) {
 	p := c.module.packets[c.id]
 	c.module.packetMu.Unlock()
 	beforeIn, beforeOut := p.raw.Usage()
-	status, _ := c.request("/api/packet/"+c.id+"/upload/2", []byte("malicious"), 9999, make([]byte, 32))
+	status, _ := c.uploadRequest(2, []byte("malicious"), 9999, make([]byte, packet.MACSize))
 	if status != 403 {
 		t.Fatal(status)
 	}
@@ -442,7 +471,7 @@ func TestPacketOldUploadReplayDoesNotRenewLease(t *testing.T) {
 	body := append([]byte(nil), p.authBody...)
 	p.mu.Unlock()
 	tag := packet.MAC(c.secret, "upload", c.id, 1, c.down, body)
-	status, _ := c.request("/api/packet/"+c.id+"/upload/1", body, c.down, tag)
+	status, _ := c.uploadRequest(1, body, c.down, tag)
 	if status != 200 {
 		t.Fatal(status)
 	}
@@ -594,7 +623,7 @@ func TestExpiredUploadReceiptDoesNotTerminateLiveSession(t *testing.T) {
 	last := p.last
 	p.mu.Unlock()
 	tag := packet.MAC(c.secret, "upload", c.id, 1, c.down, body)
-	status, _ := c.request("/api/packet/"+c.id+"/upload/1", body, c.down, tag)
+	status, _ := c.uploadRequest(1, body, c.down, tag)
 	if status != 410 {
 		t.Fatal(status)
 	}

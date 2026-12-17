@@ -2,6 +2,8 @@ package transport
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"net/http"
 	"net/url"
@@ -17,6 +19,29 @@ import (
 const realtimeProtocol = "naivefox"
 
 const realtimeCreditFloor = 8192 - cell.Header - cell.FrameHeader
+
+const packetPadThreshold = 8192
+
+// packetPaddedCapacity adds bounded cryptographic random padding to small and
+// handshake-sized packet cells (< 8 KiB) to obscure inner TLS/control lengths
+// and avoid fixed-size spikes, while leaving bulk cells (>= 8 KiB) unpadded.
+func packetPaddedCapacity(used int) int {
+	if used >= packetPadThreshold || used >= cell.PacketMaxCell {
+		return used
+	}
+	var raw [2]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return used
+	}
+	r := int(binary.BigEndian.Uint16(raw[:]))
+	var pad int
+	if used < 512 {
+		pad = 32 + r%385 // 32..416 bytes
+	} else {
+		pad = 64 + r%513 // 64..576 bytes
+	}
+	return min(used+pad, cell.PacketMaxCell)
+}
 
 func realtimeFramedBytes(pressure mux.Pressure) int64 {
 	// An omitted ACK must not demote credit returned by a full cell.
@@ -162,14 +187,18 @@ func (t *Transport) realtime(w http.ResponseWriter, r *http.Request, next caddyh
 }
 
 func (t *Transport) receiveRealtime(s *session, body []byte) error {
-	if len(body) != 512 && len(body) != 4096 && len(body) != 16384 && len(body) != 131072 && !(s.packet && len(body) == 8192) {
+	if s.packet {
+		if len(body) < cell.Header || len(body) > cell.PacketMaxCell {
+			return errors.New("realtime capacity")
+		}
+	} else if len(body) != 512 && len(body) != 4096 && len(body) != 16384 && len(body) != 131072 {
 		return errors.New("realtime capacity")
 	}
 	sequence, frames, filler, err := cell.Decode(body)
 	if err != nil {
 		return err
 	}
-	useful, opens := uint64(0), uint64(0)
+	useful, opens, hasFin := uint64(0), uint64(0), false
 	for _, frame := range frames {
 		if frame.Kind == cell.Auth || frame.Kind == cell.Ack || frame.Kind == cell.Hello || frame.Stream == 0 {
 			return errors.New("realtime control")
@@ -179,6 +208,9 @@ func (t *Transport) receiveRealtime(s *session, body []byte) error {
 		}
 		if frame.Kind == cell.Open {
 			opens++
+		}
+		if frame.Kind == cell.Fin {
+			hasFin = true
 		}
 	}
 	s.mu.Lock()
@@ -193,13 +225,17 @@ func (t *Transport) receiveRealtime(s *session, body []byte) error {
 	s.up++
 	s.last = time.Now()
 
-	if len(frames) != 0 {
+	// Packet uploads already receive authenticated HTTP receipts; Kind::Ack is
+	// only needed to confirm FIN application in the mux for stream retirement.
+	if (s.packet && hasFin) || (!s.packet && len(frames) != 0) {
 		s.ackPending, s.ackSequence = true, sequence
 	}
 	s.mu.Unlock()
-	select {
-	case s.wake <- struct{}{}:
-	default:
+	if !s.packet || hasFin {
+		select {
+		case s.wake <- struct{}{}:
+		default:
+		}
 	}
 	t.mu.Lock()
 	if s.packet {
@@ -225,7 +261,10 @@ func (t *Transport) receiveRealtime(s *session, body []byte) error {
 }
 
 func (s *session) maxDownCell() int {
-	if s.h3 || s.packet {
+	if s.packet {
+		return cell.PacketMaxCell
+	}
+	if s.h3 {
 		return 65536
 	}
 	return cell.MaxCell
@@ -275,7 +314,7 @@ func (t *Transport) writeRealtime(ctx context.Context, conn *websocket.Conn, s *
 
 func (t *Transport) writeCells(ctx context.Context, s *session, idleInterval time.Duration, write func([]byte) error) {
 	firstDelay := idleInterval
-	if s.h3 || s.packet {
+	if s.h3 {
 		firstDelay = 0
 	}
 	heartbeat := time.NewTimer(firstDelay)
@@ -324,6 +363,9 @@ func (t *Transport) writeCells(ctx context.Context, s *session, idleInterval tim
 			continue
 		}
 		capacity := s.readyDownCapacity(pressure)
+		if s.packet {
+			capacity = cell.PacketMaxCell
+		}
 		frames := []cell.Frame{}
 		budget := capacity - cell.Header
 		if s.ackPending {
@@ -348,6 +390,16 @@ func (t *Transport) writeCells(ctx context.Context, s *session, idleInterval tim
 			}
 			continue
 		}
+		used, useful := cell.Header, uint64(0)
+		for _, frame := range frames {
+			used += frame.Size()
+			if frame.Kind == cell.Data {
+				useful += uint64(len(frame.Body))
+			}
+		}
+		if s.packet {
+			capacity = packetPaddedCapacity(used)
+		}
 		body, err := cell.Encode(s.down, capacity, frames)
 		if err == nil {
 			s.down++
@@ -359,13 +411,6 @@ func (t *Transport) writeCells(ctx context.Context, s *session, idleInterval tim
 		}
 		if err := write(body); err != nil {
 			return
-		}
-		used, useful := cell.Header, uint64(0)
-		for _, frame := range frames {
-			used += frame.Size()
-			if frame.Kind == cell.Data {
-				useful += uint64(len(frame.Body))
-			}
 		}
 		t.mu.Lock()
 		if idleHeartbeat && len(frames) == 0 {
@@ -390,9 +435,11 @@ func (t *Transport) writeCells(ctx context.Context, s *session, idleInterval tim
 		}
 		t.stats.CellCapacities[strconv.Itoa(capacity)]++
 		t.mu.Unlock()
-		if remaining := s.peer.PressureWithCreditFloor(realtimeCreditFloor); remaining.Bytes == 0 || remaining.Queued > remaining.Bytes ||
-			realtimeFramedBytes(remaining) < int64(s.readyDownCapacity(remaining)) {
-			batchUntil = time.Time{}
+		if s.packet {
+			if remaining := s.peer.PressureWithCreditFloor(realtimeCreditFloor); remaining.Bytes == 0 || remaining.Queued > remaining.Bytes ||
+				realtimeFramedBytes(remaining) < int64(cell.PacketMaxCell) {
+				batchUntil = time.Time{}
+			}
 		}
 		heartbeat.Reset(idleInterval)
 	}

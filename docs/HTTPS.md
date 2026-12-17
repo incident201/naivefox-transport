@@ -76,17 +76,20 @@ WSS and QUIC startup keep their twenty ordered pairs.
 - POST /api/packet: a 32-byte client nonce and TLS ClientHello. The finite
   response carries the origin-issued ID and server flight. Exact retries
   return the retained response; a conflicting nonce/body is rejected.
-- POST /api/packet/{id}/auth: TLS Finished and the framed AUTH cell. The
-  exporter MAC binds the ID, acknowledged server-flight cursor and body.
-  The finite response includes an authenticated cursor and encrypted HELLO.
-- POST /api/packet/{id}/upload/{sequence}: one completed ciphertext block,
-  at most 64 KiB, with known Content-Length. NaiveFox-Cursor and NaiveFox-MAC
-  authenticate the request. The response acknowledges the contiguous
-  accepted prefix with an authenticated counter; HTTP status alone is not ACK.
-- GET /api/packet/{id}/download?generation=N&cursor=N: a signed streaming GET.
-  Each item contains an eight-byte sequence, four-byte length, 32-byte MAC and
-  at most 64 KiB of ciphertext. HTTP chunks are arbitrary. A new signed
-  generation replaces the previous download.
+- POST /api/packet/auth: TLS Finished and the framed AUTH cell, routed by the
+  NaiveFox-Session header. The 128-bit exporter MAC binds the ID, acknowledged
+  server-flight cursor and body. The finite response includes an authenticated
+  cursor, 16-byte MAC and encrypted HELLO.
+- POST /api/packet/upload/{sequence}: routed by NaiveFox-Session, carrying a
+  24-byte binary prefix (8-byte cursor and 16-byte exporter MAC) followed by
+  one completed ciphertext block, at most 64 KiB total, with known
+  Content-Length. The 32-byte response acknowledges the contiguous accepted
+  prefix with an authenticated counter; HTTP status alone is not ACK.
+- GET /api/packet/download?generation=N&cursor=N: routed by NaiveFox-Session
+  with a 16-byte NaiveFox-MAC header. Each streamed item contains an
+  eight-byte sequence, four-byte length, 16-byte MAC and at most 64 KiB of
+  ciphertext. HTTP chunks are arbitrary. A new signed generation replaces the
+  previous download.
 
 Interrupted or timed-out finite POST body reads return HTTP 503. No partial
 body is accepted and no cursor advances, so the client retries the exact signed
@@ -132,16 +135,20 @@ may remove Content-Length or reframe the finite origin request as HTTP/1.1
 chunked. The origin still reads a bounded body to successful EOF before
 accepting it; size and read deadlines reject unfinished or oversized uploads.
 
-Packet upload cell selection accounts for framing and includes an 8-KiB
-capacity, so a 4-KiB application write does not need a second POST merely for
-its headers. The packet downlink batches ready ACK, CREDIT and payload in one
-window of at most 2 ms, opened when the drained queue gets new work; a full
-cell bypasses that wait. Once the window closes, full cells of a backlog that
-is not limited by stream credit are sent without waiting again; a partial tail
-or a small credit grant opens a new window. This prevents small control writes
-from consuming the idle TCP congestion window before the reply. OPENED is sent
-without waiting, because the client sends no target data before it arrives. The
-cell length and body are written to inner TLS together. Direct carrier
+Sustained packet cells are exact-fit up to 65,344 bytes (so a full cell
+encrypts into four TLS 1.3 records and one single 64-KiB block without
+splitting or stub POSTs). Cells smaller than 8 KiB add bounded cryptographic
+random padding (32..416 bytes below 512 bytes; 64..576 bytes from 512 to 8191
+bytes) to obscure control and inner-TLS handshake lengths while keeping bulk
+cells unpadded. DATA frames coalesce up to 65,312 bytes in a byte-bounded
+512-KiB per-stream server output queue. Standalone CREDIT wakes are thresholded
+at 25% of the receive window (1 MiB client, 256 KiB server), piggybacked on
+other frames immediately, and suppressed after FIN. Packet Kind::Ack is emitted
+only when a cell carries FIN. Client uploads send OPEN and idle bursts
+immediately (Minshall-Nagle) and keep a 25-second idle heartbeat; the server
+downlink emits an encrypted heartbeat every five seconds without an initial
+empty cell, writes each framed download block in one contiguous HTTP write, and
+batches ready partial work in one window of at most 2 ms. Direct carrier
 scheduling remains unchanged.
 
 The configured max_sessions is shared across direct and packet admission.

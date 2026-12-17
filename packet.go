@@ -21,9 +21,15 @@ import (
 	"github.com/incident201/naivefox-transport/internal/packet"
 )
 
-const packetSetupLimit = 65536
-const maxPacketSessions = 32
-const maxPacketProvisional = 16
+const (
+	packetSetupLimit      = 65536
+	maxPacketSessions     = 32
+	maxPacketProvisional  = 16
+	packetUploadPrefix    = 8 + packet.MACSize
+	packetDownHeader      = 8 + 4 + packet.MACSize
+	packetUploadReplySize = 8 + 8 + packet.MACSize
+	packetAuthReplyHeader = 8 + packet.MACSize + 4
+)
 
 type packetSession struct {
 	owner                       *Transport
@@ -199,14 +205,18 @@ func (t *Transport) servePacket(w http.ResponseWriter, r *http.Request, next cad
 	if r.URL.Path == "/api/packet" && r.Method == http.MethodPost && r.URL.RawQuery == "" {
 		return t.beginPacket(w, r)
 	}
-	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/packet/"), "/")
-	if len(parts) < 2 || len(parts[0]) != 64 {
+	id := r.Header.Get("NaiveFox-Session")
+	if len(id) != 64 {
 		w.WriteHeader(http.StatusNotFound)
 		return nil
 	}
-	id := parts[0]
 	decoded, err := hex.DecodeString(id)
 	if err != nil || hex.EncodeToString(decoded) != id {
+		w.WriteHeader(http.StatusNotFound)
+		return nil
+	}
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/packet/"), "/")
+	if len(parts) < 1 {
 		w.WriteHeader(http.StatusNotFound)
 		return nil
 	}
@@ -228,7 +238,7 @@ func (t *Transport) servePacket(w http.ResponseWriter, r *http.Request, next cad
 		return nil
 	}
 	defer func() { p.mu.Lock(); p.active--; p.mu.Unlock() }()
-	if len(parts) == 2 && parts[1] == "auth" && r.Method == http.MethodPost && r.URL.RawQuery == "" {
+	if len(parts) == 1 && parts[0] == "auth" && r.Method == http.MethodPost && r.URL.RawQuery == "" {
 		return t.authenticatePacket(w, r, p)
 	}
 	p.mu.Lock()
@@ -239,15 +249,15 @@ func (t *Transport) servePacket(w http.ResponseWriter, r *http.Request, next cad
 		w.WriteHeader(http.StatusForbidden)
 		return nil
 	}
-	if len(parts) == 3 && parts[1] == "upload" && r.Method == http.MethodPost && r.URL.RawQuery == "" {
-		sequence, err := packetNumber(parts[2])
+	if len(parts) == 2 && parts[0] == "upload" && r.Method == http.MethodPost && r.URL.RawQuery == "" {
+		sequence, err := packetNumber(parts[1])
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return nil
 		}
 		return t.uploadPacket(w, r, p, secret, sequence)
 	}
-	if len(parts) == 2 && parts[1] == "download" && r.Method == http.MethodGet {
+	if len(parts) == 1 && parts[0] == "download" && r.Method == http.MethodGet {
 		return t.downloadPacket(w, r, p, secret)
 	}
 	w.WriteHeader(http.StatusNotFound)
@@ -416,7 +426,7 @@ func (t *Transport) authenticatePacket(w http.ResponseWriter, r *http.Request, p
 	body, err := packetBody(w, r, packetSetupLimit)
 	cursor, numberErr := packetNumber(r.Header.Get("NaiveFox-Cursor"))
 	tag, tagErr := hex.DecodeString(r.Header.Get("NaiveFox-MAC"))
-	if err != nil || numberErr != nil || tagErr != nil || len(tag) != 32 {
+	if err != nil || numberErr != nil || tagErr != nil || len(tag) != packet.MACSize {
 		w.WriteHeader(packetBodyStatus(err, http.StatusBadRequest))
 		return nil
 	}
@@ -490,11 +500,11 @@ func (p *packetSession) prepareAuth() {
 		p.close()
 		return
 	}
-	reply := make([]byte, 44+len(flight))
+	reply := make([]byte, packetAuthReplyHeader+len(flight))
 	binary.BigEndian.PutUint64(reply[:8], next)
-	copy(reply[8:40], packet.MAC(secret, "auth-reply", p.id, 2, next, flight))
-	binary.BigEndian.PutUint32(reply[40:44], uint32(len(flight)))
-	copy(reply[44:], flight)
+	copy(reply[8:8+packet.MACSize], packet.MAC(secret, "auth-reply", p.id, 2, next, flight))
+	binary.BigEndian.PutUint32(reply[8+packet.MACSize:packetAuthReplyHeader], uint32(len(flight)))
+	copy(reply[packetAuthReplyHeader:], flight)
 	p.mu.Lock()
 	p.authReply = reply
 	p.mu.Unlock()
@@ -506,16 +516,20 @@ func readPacketCell(reader io.Reader) ([]byte, error) {
 		return nil, err
 	}
 	size := binary.BigEndian.Uint32(prefix[:])
-	if size != 512 && size != 4096 && size != 8192 && size != 16384 && size != 131072 {
+	if size < cell.Header || size > cell.PacketMaxCell {
 		return nil, errors.New("packet cell capacity")
 	}
 	body := make([]byte, size)
 	_, err := io.ReadFull(reader, body)
 	return body, err
 }
-func writePacketCell(writer io.Writer, body []byte) error {
+func writePacketCellBuf(writer io.Writer, body []byte, scratch *[]byte) error {
 	// A separate length-prefix write creates another TLS record and flush.
-	framed := make([]byte, 4+len(body))
+	needed := 4 + len(body)
+	if cap(*scratch) < needed {
+		*scratch = make([]byte, needed)
+	}
+	framed := (*scratch)[:needed]
 	binary.BigEndian.PutUint32(framed[:4], uint32(len(body)))
 	copy(framed[4:], body)
 	n, err := writer.Write(framed)
@@ -523,6 +537,10 @@ func writePacketCell(writer io.Writer, body []byte) error {
 		return io.ErrShortWrite
 	}
 	return err
+}
+func writePacketCell(writer io.Writer, body []byte) error {
+	var scratch []byte
+	return writePacketCellBuf(writer, body, &scratch)
 }
 
 func (t *Transport) runPacket(p *packetSession) {
@@ -589,11 +607,21 @@ func (t *Transport) runPacket(p *packetSession) {
 }
 
 func (t *Transport) uploadPacket(w http.ResponseWriter, r *http.Request, p *packetSession, secret []byte, sequence uint64) error {
-	body, err := packetBody(w, r, packet.MaxBlock)
-	cursor, numberErr := packetNumber(r.Header.Get("NaiveFox-Cursor"))
-	tag, tagErr := hex.DecodeString(r.Header.Get("NaiveFox-MAC"))
-	if err != nil || numberErr != nil || tagErr != nil || !packet.Verify(secret, "upload", p.id, sequence, cursor, body, tag) {
+	rawBody, err := packetBody(w, r, packet.MaxBlock)
+	if err != nil {
 		w.WriteHeader(packetBodyStatus(err, http.StatusForbidden))
+		return nil
+	}
+	if len(rawBody) <= packetUploadPrefix {
+		w.WriteHeader(http.StatusForbidden)
+		return nil
+	}
+	cursor := binary.BigEndian.Uint64(rawBody[:8])
+	tag := rawBody[8:packetUploadPrefix]
+	body := rawBody[packetUploadPrefix:]
+	digest := sha256.Sum256(body)
+	if !packet.VerifyDigest(secret, "upload", p.id, sequence, cursor, digest, tag) {
+		w.WriteHeader(http.StatusForbidden)
 		return nil
 	}
 	if err := p.raw.Ack(cursor); err != nil {
@@ -602,7 +630,7 @@ func (t *Transport) uploadPacket(w http.ResponseWriter, r *http.Request, p *pack
 		return nil
 	}
 	previous := p.raw.Uploaded()
-	next, err := p.raw.Put(sequence, body)
+	next, err := p.raw.PutOwnedWithHash(sequence, body, digest)
 	if errors.Is(err, packet.ErrFull) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return nil
@@ -621,10 +649,10 @@ func (t *Transport) uploadPacket(w http.ResponseWriter, r *http.Request, p *pack
 		p.last = time.Now()
 	}
 	p.mu.Unlock()
-	reply := make([]byte, 48)
+	reply := make([]byte, packetUploadReplySize)
 	binary.BigEndian.PutUint64(reply[:8], next)
 	binary.BigEndian.PutUint64(reply[8:16], sequence)
-	copy(reply[16:], packet.MAC(secret, "upload-reply", p.id, next, sequence, body))
+	copy(reply[16:], packet.MACDigest(secret, "upload-reply", p.id, next, sequence, digest))
 	return packetReply(w, r, http.StatusOK, reply)
 }
 
@@ -657,9 +685,10 @@ func (t *Transport) downloadPacket(w http.ResponseWriter, r *http.Request, p *pa
 	p.writer.Do(func() {
 		go func() {
 			defer p.close()
+			cellBuf := make([]byte, 0, 4+cell.PacketMaxCell)
 			t.writeCells(p.ctx, state, 5*time.Second, func(body []byte) error {
 				p.raw.Cork()
-				err := writePacketCell(p.tls, body)
+				err := writePacketCellBuf(p.tls, body, &cellBuf)
 				if uncorked := p.raw.Uncork(); err == nil {
 					err = uncorked
 				}
@@ -673,24 +702,23 @@ func (t *Transport) downloadPacket(w http.ResponseWriter, r *http.Request, p *pa
 	if err := controller.Flush(); err != nil {
 		return err
 	}
+	frameBuf := make([]byte, packetDownHeader+packet.MaxBlock)
 	for {
-		block, err := p.raw.Next(r.Context(), generation, cursor)
+		seq, body, err := p.raw.NextInto(r.Context(), generation, cursor, frameBuf[packetDownHeader:packetDownHeader])
 		if err != nil {
 			return nil
 		}
 		if err := controller.SetWriteDeadline(time.Now().Add(30 * time.Second)); err != nil {
 			return err
 		}
-		var header [44]byte
-		binary.BigEndian.PutUint64(header[:8], block.Sequence)
-		binary.BigEndian.PutUint32(header[8:12], uint32(len(block.Body)))
-		copy(header[12:44], packet.MAC(secret, "down", p.id, block.Sequence, 0, block.Body))
-		for _, part := range [][]byte{header[:], block.Body} {
-			if n, err := w.Write(part); err != nil {
-				return err
-			} else if n != len(part) {
-				return io.ErrShortWrite
-			}
+		binary.BigEndian.PutUint64(frameBuf[:8], seq)
+		binary.BigEndian.PutUint32(frameBuf[8:12], uint32(len(body)))
+		copy(frameBuf[12:packetDownHeader], packet.MAC(secret, "down", p.id, seq, 0, body))
+		frame := frameBuf[:packetDownHeader+len(body)]
+		if n, err := w.Write(frame); err != nil {
+			return err
+		} else if n != len(frame) {
+			return io.ErrShortWrite
 		}
 		cursor++
 		// Blocks that are already queued share one flush.

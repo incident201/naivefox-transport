@@ -85,18 +85,17 @@ func TestPacketH2IncompleteBodyCanRetryWithoutClosingSession(t *testing.T) {
 	server.EnableHTTP2 = true
 	server.StartTLS()
 	defer server.Close()
-	request := func(reader io.Reader, tag []byte) (int, []byte) {
+	request := func(reader io.Reader, contentLen int) (int, []byte) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/api/packet/"+state.id+"/upload/0", reader)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/api/packet/upload/0", reader)
 		if err != nil {
 			t.Fatal(err)
 		}
-		req.ContentLength = int64(len(body))
+		req.ContentLength = int64(contentLen)
 		req.Header.Set("Content-Type", "application/octet-stream")
-		req.Header.Set("NaiveFox-Cursor", "0")
-		req.Header.Set("NaiveFox-MAC", hex.EncodeToString(tag))
+		req.Header.Set("NaiveFox-Session", state.id)
 		response, err := server.Client().Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -109,16 +108,19 @@ func TestPacketH2IncompleteBodyCanRetryWithoutClosingSession(t *testing.T) {
 		return response.StatusCode, reply
 	}
 	tag := packet.MAC(secret, "upload", state.id, 0, 0, body)
+	framed := make([]byte, packetUploadPrefix+len(body))
+	copy(framed[8:packetUploadPrefix], tag)
+	copy(framed[packetUploadPrefix:], body)
 	missing, writer := io.Pipe()
 	defer missing.Close()
 	defer writer.Close()
-	status, _ := request(missing, tag)
+	status, _ := request(missing, len(framed))
 	if status != http.StatusServiceUnavailable || state.raw.Uploaded() != 0 || state.closed {
 		t.Fatalf("incomplete body: status=%d next=%d closed=%v", status, state.raw.Uploaded(), state.closed)
 	}
 	for i := 0; i < 2; i++ {
-		status, reply := request(bytes.NewReader(body), tag)
-		if status != http.StatusOK || len(reply) != 48 || binary.BigEndian.Uint64(reply[:8]) != 1 {
+		status, reply := request(bytes.NewReader(framed), len(framed))
+		if status != http.StatusOK || len(reply) != packetUploadReplySize || binary.BigEndian.Uint64(reply[:8]) != 1 {
 			t.Fatalf("retry %d: status=%d reply length=%d", i, status, len(reply))
 		}
 	}
@@ -130,9 +132,9 @@ func TestPacketH2IncompleteBodyCanRetryWithoutClosingSession(t *testing.T) {
 	if n, err := state.raw.Read(make([]byte, 1)); n != 0 || err == nil {
 		t.Fatalf("duplicate delivery: %d %v", n, err)
 	}
-	badTag := append([]byte(nil), tag...)
-	badTag[0] ^= 1
-	if status, _ := request(bytes.NewReader(body), badTag); status != http.StatusForbidden {
+	badFramed := append([]byte(nil), framed...)
+	badFramed[8] ^= 1
+	if status, _ := request(bytes.NewReader(badFramed), len(badFramed)); status != http.StatusForbidden {
 		t.Fatalf("bad MAC accepted: %d", status)
 	}
 }

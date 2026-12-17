@@ -10,6 +10,8 @@ const (
 	Header            = 16
 	FrameHeader       = 16
 	MaxCell           = 256 * 1024
+	PacketMaxCell     = 65344
+	PacketMaxData     = PacketMaxCell - Header - FrameHeader
 	Window            = 512 * 1024
 	HTTP3Window       = 1024 * 1024
 	PacketWindow      = 4 * 1024 * 1024
@@ -35,6 +37,22 @@ type Frame struct {
 func (f Frame) Size() int { return FrameHeader + len(f.Body) }
 
 func Encode(sequence uint32, capacity int, frames []Frame) ([]byte, error) {
+	body, err := encodeAt(sequence, capacity, frames, 0)
+	return body, err
+}
+
+// EncodePrefixed writes a four-byte big-endian cell length prefix immediately
+// before the encoded cell in a single allocation.
+func EncodePrefixed(sequence uint32, capacity int, frames []Frame) ([]byte, error) {
+	body, err := encodeAt(sequence, capacity, frames, 4)
+	if err != nil {
+		return nil, err
+	}
+	binary.BigEndian.PutUint32(body[:4], uint32(capacity))
+	return body, nil
+}
+
+func encodeAt(sequence uint32, capacity int, frames []Frame, prefix int) ([]byte, error) {
 	if capacity < Header || capacity > MaxCell || len(frames) > 4096 {
 		return nil, errors.New("invalid cell capacity")
 	}
@@ -48,9 +66,12 @@ func Encode(sequence uint32, capacity int, frames []Frame) ([]byte, error) {
 	if used > capacity {
 		return nil, errors.New("cell overflow")
 	}
-	body := make([]byte, capacity)
-	if _, err := rand.Read(body[used:]); err != nil {
-		return nil, err
+	raw := make([]byte, prefix+capacity)
+	body := raw[prefix:]
+	if used < capacity {
+		if _, err := rand.Read(body[used:]); err != nil {
+			return nil, err
+		}
 	}
 	copy(body, "NFOX")
 	binary.BigEndian.PutUint32(body[4:8], sequence)
@@ -66,7 +87,7 @@ func Encode(sequence uint32, capacity int, frames []Frame) ([]byte, error) {
 		copy(body[pos+FrameHeader:], f.Body)
 		pos += f.Size()
 	}
-	return body, nil
+	return raw, nil
 }
 
 func Decode(body []byte) (uint32, []Frame, int, error) {
